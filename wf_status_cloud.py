@@ -1554,11 +1554,11 @@ def build_roster_html(players: list) -> str:
   .header {{
     display: flex;
     align-items: center;
-    padding: 8px 8px;
+    padding: 8px 6px;
     background: #17181b;
     border-bottom: 1px solid #32343a;
     font-family: 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 700;
     letter-spacing: 0.3px;
     color: #dcdfe4;
@@ -1567,10 +1567,10 @@ def build_roster_html(players: list) -> str:
   .row {{
     display: flex;
     align-items: center;
-    padding: 5px 8px;
+    padding: 5px 6px;
     border-bottom: 1px solid #26282d;
-    font-size: 18px;
-    line-height: 1.2;
+    font-size: 15.5px;
+    line-height: 1.25;
   }}
   .row:nth-child(even) {{
     background: #222428;
@@ -1579,19 +1579,19 @@ def build_roster_html(players: list) -> str:
     border-bottom: none;
   }}
   .col-rank {{
-    width: 48px;
+    width: 44px;
     flex-shrink: 0;
     font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 15px;
+    font-size: 14.5px;
     font-weight: 700;
   }}
   .badge {{
     display: inline-block;
-    min-width: 42px;
+    min-width: 38px;
     text-align: center;
-    padding: 2px 3px;
+    padding: 2px 2px;
     border-radius: 4px;
-    letter-spacing: -0.5px;
+    letter-spacing: -0.6px;
   }}
   .rank-1 {{
     color: #f5c542;
@@ -1616,31 +1616,32 @@ def build_roster_html(players: list) -> str:
   .col-name {{
     flex: 1;
     min-width: 0;
-    padding-right: 6px;
-    font-size: 18px;
+    padding-right: 5px;
+    font-size: 15.5px;
     font-weight: 700;
+    letter-spacing: -0.2px;
     color: #ffffff;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }}
   .col-sess {{
-    width: 86px;
+    width: 80px;
     flex-shrink: 0;
     text-align: right;
     font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 17px;
+    font-size: 16.5px;
     font-weight: 700;
     letter-spacing: -0.5px;
     color: #ffffff;
     font-variant-numeric: tabular-nums;
   }}
   .col-tot {{
-    width: 96px;
+    width: 90px;
     flex-shrink: 0;
     text-align: right;
     font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 17px;
+    font-size: 16.5px;
     font-weight: 700;
     letter-spacing: -0.5px;
     color: #ffffff;
@@ -1651,7 +1652,7 @@ def build_roster_html(players: list) -> str:
   .header .col-sess,
   .header .col-tot {{
     font-family: 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 700;
     letter-spacing: 0.3px;
     color: #dcdfe4;
@@ -1680,7 +1681,7 @@ def build_roster_html(players: list) -> str:
 
 
 async def render_roster_png_async(browser, players: list, out_path: str) -> bool:
-    """Render a crisp 2x retina PNG table so Desktop and Mobile Discord look identical."""
+    """Render a crisp 2x retina PNG table with auto-fit player names so full names fit cleanly."""
     try:
         ctx = await browser.new_context(
             viewport={"width": 460, "height": 1400},
@@ -1688,6 +1689,21 @@ async def render_roster_png_async(browser, players: list, out_path: str) -> bool
         )
         page = await ctx.new_page()
         await page.set_content(build_roster_html(players), wait_until="domcontentloaded")
+        # Auto-shrink any extra-long player name smoothly so the full name fits without clipping
+        await page.evaluate(
+            """async () => {
+              if (document.fonts && document.fonts.ready) {
+                await document.fonts.ready;
+              }
+              for (const el of document.querySelectorAll('.row .col-name')) {
+                let size = parseFloat(getComputedStyle(el).fontSize) || 15.5;
+                while (el.scrollWidth > el.clientWidth + 1 && size > 10.5) {
+                  size -= 0.5;
+                  el.style.fontSize = size + 'px';
+                }
+              }
+            }"""
+        )
         card = page.locator("#roster-card")
         await card.screenshot(path=out_path, type="png")
         await ctx.close()
