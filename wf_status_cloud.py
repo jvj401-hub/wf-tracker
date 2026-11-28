@@ -24,6 +24,11 @@ CACHE_MAX_AGE_SECONDS = 86400 * 30  # Keep seen players cached for 30 days
 PROFILE_CONCURRENCY = 5           # Fetch up to 5 player profiles at once in Playwright
 ENRICH_TIME_BUDGET_SECONDS = 45   # Never let profile lookups delay or time out the Discord update
 
+# False-Offline Safeguards (v9)
+OFFLINE_STRIKES_REQUIRED = 3      # Require 3 consecutive confirmed Offline checks (~15 mins) before showing Offline
+NEVER_SHOW_OFFLINE = False        # Set to True if you never want the Discord card to switch to Offline
+PREFERRED_SERVER_TAG = "midwest"  # Tie-breaker when auto-recovering server link from wfservers.com
+
 THUMBNAIL_URL = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/228380/header.jpg"
 ROSTER_IMAGE_FILENAME = "roster.png"
 
@@ -130,6 +135,87 @@ def save_api_cache(server_id: str, player_api_template: str = None) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
+
+
+def load_status_state() -> dict:
+    default_state = {
+        "active_server_url": SERVER_PAGE_URL.strip(),
+        "offline_strikes": 0,
+        "last_status": "unknown",
+    }
+    path = resolve_state_path("status_state.json")
+    if not os.path.exists(path):
+        return default_state
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                "active_server_url": str(data.get("active_server_url") or SERVER_PAGE_URL.strip()).strip(),
+                "offline_strikes": max(0, int(data.get("offline_strikes", 0))),
+                "last_status": str(data.get("last_status") or "unknown"),
+            }
+    except Exception:
+        pass
+    return default_state
+
+
+def save_status_state(state: dict) -> bool:
+    """Only writes status_state.json when values actually change (prevents needless git commits)."""
+    clean = {
+        "active_server_url": str(state.get("active_server_url") or SERVER_PAGE_URL.strip()).strip(),
+        "offline_strikes": max(0, int(state.get("offline_strikes", 0))),
+        "last_status": str(state.get("last_status") or "unknown"),
+    }
+    path = resolve_state_path("status_state.json")
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+            if existing == clean:
+                return False
+        except Exception:
+            pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(clean, f, indent=2, sort_keys=True)
+        f.write("\n")
+    return True
+
+
+def evaluate_telemetry_snapshot(full_text: str, parsed: dict, dom_players: list, json_players: list) -> dict:
+    """
+    Safeguard 1: Strictly separate incomplete/timed-out page loads from real Online or Offline states.
+    Returns dict with keys: state ('online' | 'offline' | 'scrape_error'), reason.
+    """
+    text = full_text or ""
+    upper_text = text.upper()
+    lower_text = text.lower()
+
+    if not text.strip() or "LOADING SERVER TELEMETRY" in upper_text:
+        return {"state": "scrape_error", "reason": "telemetry_still_loading_or_empty"}
+
+    has_players = bool(dom_players or json_players)
+    has_real_details = (
+        parsed.get("name") is not None
+        or parsed.get("maximum") is not None
+        or "server details" in lower_text
+        or "players / capacity" in lower_text
+    )
+
+    if parsed.get("online") is True or has_players:
+        return {"state": "online", "reason": "confirmed_online"}
+
+    if parsed.get("online") is False:
+        if has_real_details:
+            return {"state": "offline", "reason": "confirmed_offline_badge"}
+        return {"state": "scrape_error", "reason": "offline_word_without_server_details"}
+
+    # No explicit ONLINE/OFFLINE badge, but valid capacity loaded -> treat as online
+    if parsed.get("maximum") is not None:
+        return {"state": "online", "reason": "capacity_loaded"}
+
+    return {"state": "scrape_error", "reason": "missing_server_telemetry"}
 
 
 def normalize_name(text: str) -> str:
@@ -1140,40 +1226,115 @@ def extract_detail_fields_from_text(full_text: str) -> dict:
     return info
 
 
-async def discover_server_url_fallback(page, target_norm: str) -> str:
-    await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+async def discover_server_url_fallback(page, target_norm: str, preferred_tag: str = PREFERRED_SERVER_TAG) -> dict:
+    """
+    Safeguard 3: Scan wfservers.com homepage to find the current active server.html?id=... link
+    for Get ReKt 420 if the saved link stalls or reports Offline.
+    """
     try:
-        await page.wait_for_function("() => document.querySelectorAll('a[href*=\"server.html\"]').length > 0", timeout=10000)
-    except Exception:
-        pass
-    await page.wait_for_timeout(1200)
+        await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=25000)
+        try:
+            await page.wait_for_function(
+                "() => document.querySelectorAll('a[href*=\"server.html\"]').length > 0",
+                timeout=10000,
+            )
+        except Exception:
+            pass
+        await page.wait_for_timeout(1500)
+    except Exception as e:
+        print(f"Homepage discovery failed: {e}")
+        return {"url": None, "players": -1, "online_hint": False}
 
-    js = r"""(targetNorm) => {
+    js = r"""({ targetNorm, prefTag }) => {
       const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
       const candidates = [];
       for (const a of document.querySelectorAll('a[href*="server.html"]')) {
         const href = a.getAttribute('href') || '';
+        if (!href) continue;
         const row = a.closest('tr, [class*="server"], [class*="row"], [class*="card"], li') || a;
         const txt = (row.innerText || a.innerText || '').trim();
+        const low = txt.toLowerCase();
         if (norm(txt).includes(targetNorm)) {
           const m = txt.match(/(\d+)\s*\/\s*(\d+)/);
           const players = m ? parseInt(m[1], 10) : -1;
-          candidates.push({ href, players, len: txt.length });
+          const isOffline = /\boffline\b/i.test(low);
+          const hasPref = prefTag ? low.includes(prefTag.toLowerCase()) : false;
+          candidates.push({
+            href,
+            players,
+            online: !isOffline && (players >= 0 || /\bonline\b/i.test(low)),
+            hasPref,
+            len: txt.length,
+          });
         }
       }
-      candidates.sort((a, b) => (b.players - a.players) || (a.len - b.len));
-      return candidates.length ? candidates[0].href : null;
+      candidates.sort((a, b) =>
+        (Number(b.online) - Number(a.online)) ||
+        (Number(b.hasPref) - Number(a.hasPref)) ||
+        (b.players - a.players) ||
+        (a.len - b.len)
+      );
+      return candidates.length ? candidates[0] : null;
     }"""
     try:
-        href = await page.evaluate(js, target_norm)
-        if href:
-            return urljoin(TARGET_URL, href)
-    except Exception:
-        pass
-    return SERVER_PAGE_URL
+        best = await page.evaluate(js, {"targetNorm": target_norm, "prefTag": preferred_tag or ""})
+        if best and best.get("href"):
+            return {
+                "url": urljoin(TARGET_URL, best["href"]),
+                "players": int(best.get("players", -1)),
+                "online_hint": bool(best.get("online", False)),
+            }
+    except Exception as e:
+        print(f"Homepage evaluation error: {e}")
+    return {"url": None, "players": -1, "online_hint": False}
 
 
-async def fetch_server_status_async() -> dict:
+async def load_server_page_snapshot(page, server_url: str, captured_json: list) -> dict:
+    """Navigate to server.html, wait cleanly for telemetry hydration, and parse snapshot."""
+    captured_json.clear()
+    loaded_ok = False
+    for attempt in range(2):
+        try:
+            await page.goto(server_url, wait_until="domcontentloaded", timeout=25000)
+            await page.wait_for_function(
+                "() => !document.body.innerText.includes('LOADING SERVER TELEMETRY') && (/active\\s+players/i.test(document.body.innerText) || /server\\s+details/i.test(document.body.innerText))",
+                timeout=18000,
+            )
+            loaded_ok = True
+            break
+        except Exception as e:
+            print(f"Server page attempt {attempt + 1} slow/failed ({server_url}): {e}")
+            if attempt == 0:
+                await page.wait_for_timeout(1500)
+
+    if loaded_ok:
+        await page.wait_for_timeout(1200)
+
+    dom_players, sample_raw = await extract_active_players_from_dom(page)
+    full_text = await page.locator("body").inner_text()
+    parsed = extract_detail_fields_from_text(full_text)
+
+    # If header shows >0 players but active player rows are still hydrating, wait briefly and re-read
+    if (parsed["current"] or 0) > 0 and not dom_players:
+        await page.wait_for_timeout(3000)
+        dom_players, sample_raw = await extract_active_players_from_dom(page)
+        full_text = await page.locator("body").inner_text()
+        parsed = extract_detail_fields_from_text(full_text)
+
+    json_players = extract_active_players_from_json(captured_json)
+    verdict = evaluate_telemetry_snapshot(full_text, parsed, dom_players, json_players)
+    return {
+        "server_url": server_url,
+        "loaded_ok": loaded_ok,
+        "dom_players": dom_players,
+        "json_players": json_players,
+        "full_text": full_text,
+        "parsed": parsed,
+        "verdict": verdict,
+    }
+
+
+async def fetch_server_status_async(status_state: dict) -> dict:
     t0 = time.monotonic()
     target_norm = normalize_name(SERVER_NAME)
     captured_json = []
@@ -1184,10 +1345,10 @@ async def fetch_server_status_async() -> dict:
         page = await context.new_page()
         await page.route("**/*", block_heavy_assets)
 
-        server_url = SERVER_PAGE_URL.strip()
+        server_url = (status_state.get("active_server_url") or SERVER_PAGE_URL).strip()
         if not server_url:
-            server_url = await discover_server_url_fallback(page, target_norm)
-        server_id = extract_server_id(server_url)
+            found_home = await discover_server_url_fallback(page, target_norm)
+            server_url = found_home["url"] or SERVER_PAGE_URL
 
         async def handle_response(response):
             try:
@@ -1199,37 +1360,57 @@ async def fetch_server_status_async() -> dict:
 
         page.on("response", lambda r: asyncio.create_task(handle_response(r)))
 
-        # Navigate directly to server.html?id=... with 1 automatic retry
-        loaded_ok = False
-        for attempt in range(2):
-            try:
-                await page.goto(server_url, wait_until="domcontentloaded", timeout=25000)
-                await page.wait_for_function(
-                    "() => !document.body.innerText.includes('LOADING SERVER TELEMETRY') && (/active\\s+players/i.test(document.body.innerText) || /server\\s+details/i.test(document.body.innerText))",
-                    timeout=15000,
-                )
-                loaded_ok = True
-                break
-            except Exception as e:
-                print(f"Server page attempt {attempt + 1} slow/failed: {e}")
-                if attempt == 0:
-                    await page.wait_for_timeout(1500)
+        # Primary load of active server URL
+        snap = await load_server_page_snapshot(page, server_url, captured_json)
+        verdict = snap["verdict"]
 
-        if loaded_ok:
-            await page.wait_for_timeout(1200)
+        # Safeguard 3: Auto-recover server URL from wfservers.com homepage if load failed OR reported Offline
+        if verdict["state"] in ("scrape_error", "offline"):
+            print(f"Primary check returned '{verdict['state']}' ({verdict['reason']}). Running Safeguard 3 homepage check...")
+            home_hit = await discover_server_url_fallback(page, target_norm)
+            new_url = home_hit.get("url")
 
-        dom_players, sample_raw = await extract_active_players_from_dom(page)
-        full_text = await page.locator("body").inner_text()
-        parsed = extract_detail_fields_from_text(full_text)
+            if new_url and new_url != server_url:
+                print(f"Safeguard 3: Discovered new Get ReKt 420 link on homepage: {new_url}")
+                rec_snap = await load_server_page_snapshot(page, new_url, captured_json)
+                if rec_snap["verdict"]["state"] == "online" or (
+                    verdict["state"] == "scrape_error" and rec_snap["verdict"]["state"] == "offline"
+                ):
+                    snap = rec_snap
+                    verdict = rec_snap["verdict"]
+                    server_url = new_url
+            elif new_url and home_hit.get("online_hint") and verdict["state"] == "scrape_error":
+                print("Safeguard 3: Homepage shows server online; retrying server detail page once...")
+                rec_snap = await load_server_page_snapshot(page, server_url, captured_json)
+                if rec_snap["verdict"]["state"] != "scrape_error":
+                    snap = rec_snap
+                    verdict = rec_snap["verdict"]
+            elif new_url and home_hit.get("online_hint") and verdict["state"] == "offline":
+                # Homepage says ONLINE while detail page said OFFLINE -> treat as inconsistent/transient telemetry
+                print("Safeguard 3: Homepage still lists server online while detail page said Offline — treating as transient glitch.")
+                verdict = {"state": "scrape_error", "reason": "homepage_online_detail_offline_mismatch"}
 
-        # If header shows >0 players but active player rows are still hydrating, wait briefly and re-read
-        if (parsed["current"] or 0) > 0 and not dom_players:
-            await page.wait_for_timeout(3000)
-            dom_players, sample_raw = await extract_active_players_from_dom(page)
-            full_text = await page.locator("body").inner_text()
-            parsed = extract_detail_fields_from_text(full_text)
+        # Safeguard 1: If telemetry never loaded cleanly, abort before touching Discord
+        if verdict["state"] == "scrape_error":
+            await browser.close()
+            print(f"Total scrape time: {time.monotonic() - t0:.1f}s (aborted: {verdict['reason']})")
+            return {
+                "status": "scrape_error",
+                "reason": verdict["reason"],
+                "found": False,
+                "server_name": SERVER_NAME,
+                "server_url": server_url,
+                "current": 0,
+                "maximum": 24,
+                "players": [],
+                "roster_png_path": None,
+            }
 
-        json_players = extract_active_players_from_json(captured_json)
+        server_id = extract_server_id(server_url)
+        dom_players = snap["dom_players"]
+        json_players = snap["json_players"]
+        full_text = snap["full_text"]
+        parsed = snap["parsed"]
         leaders_map = extract_duration_leaders_map(full_text)
 
         if dom_players:
@@ -1267,38 +1448,49 @@ async def fetch_server_status_async() -> dict:
         players = players[:MAX_PLAYERS_SHOWN]
         display_server_name = parsed["name"] or SERVER_NAME
 
-        totals_cache = load_totals_cache(server_id)
-        api_cache = load_api_cache(server_id)
+        is_online = verdict["state"] == "online"
+        current = parsed["current"] if parsed["current"] is not None else len(players)
+        maximum = parsed["maximum"] if parsed["maximum"] is not None else 24
 
-        if players:
+        if not is_online or current == 0:
+            players = []
+            if not is_online:
+                current = 0
+
+        if is_online and players:
+            totals_cache = load_totals_cache(server_id)
+            api_cache = load_api_cache(server_id)
             cache_dirty = await enrich_missing_totals_fast(
                 context, players, totals_cache, api_cache, server_id, display_server_name, SERVER_NAME
             )
             if cache_dirty:
                 save_totals_cache(totals_cache)
 
-        # Fallback: Duration Leaders Top 20 on this exact server page
-        for pl in players:
-            if parse_duration_seconds(pl.get("total")) is None:
-                fb = leaders_map.get(pl["name"].lower())
-                if fb is not None:
-                    pl["total"] = fb
+            for pl in players:
+                if parse_duration_seconds(pl.get("total")) is None:
+                    fb = leaders_map.get(pl["name"].lower())
+                    if fb is not None:
+                        pl["total"] = fb
 
-        current = parsed["current"] if parsed["current"] is not None else len(players)
-        maximum = parsed["maximum"] if parsed["maximum"] is not None else 24
-
-        if current == 0:
-            players = []
-
+        # Only render PNG if we're actually going to send an update to Discord
+        should_render_png = is_online or (
+            not NEVER_SHOW_OFFLINE and (status_state.get("offline_strikes", 0) + 1) >= OFFLINE_STRIKES_REQUIRED
+        )
         roster_png_path = os.path.join(BASE_DIR, ROSTER_IMAGE_FILENAME)
-        has_roster_png = await render_roster_png_async(browser, players, roster_png_path)
+        has_roster_png = False
+        if should_render_png:
+            has_roster_png = await render_roster_png_async(browser, players, roster_png_path)
         await browser.close()
 
-    found = parsed["online"] is not False and (parsed["online"] is True or parsed["maximum"] is not None)
-    print(f"Total scrape time: {time.monotonic() - t0:.1f}s ({current}/{maximum} players, png={has_roster_png})")
+    print(
+        f"Total scrape time: {time.monotonic() - t0:.1f}s "
+        f"(status={verdict['state']}, {current}/{maximum} players, png={has_roster_png})"
+    )
 
     return {
-        "found": found,
+        "status": verdict["state"],
+        "reason": verdict["reason"],
+        "found": is_online,
         "server_name": display_server_name,
         "server_url": server_url,
         "current": current,
@@ -1611,21 +1803,86 @@ def send_discord_request(method: str, url: str, payload: dict, image_path: str =
     return res
 
 
+def decide_discord_action(info: dict, status_state: dict, has_existing_card: bool) -> tuple:
+    """
+    Applies Safeguard 1 (skip failed loads) and Safeguard 2 (consecutive Offline strike counter).
+    Returns (should_update_discord: bool, new_state: dict, log_message: str).
+    """
+    new_state = dict(status_state)
+    status = info.get("status", "scrape_error")
+
+    # Safeguard 1: Never touch Discord when telemetry failed to load cleanly
+    if status == "scrape_error":
+        return (
+            False,
+            new_state,
+            f"Safeguard 1: Skipping Discord update ({info.get('reason', 'load_failed')}). "
+            "Keeping existing live card intact.",
+        )
+
+    # Online -> reset strikes, save recovered URL if changed, update Discord normally
+    if status == "online":
+        new_state["active_server_url"] = info.get("server_url") or new_state.get("active_server_url") or SERVER_PAGE_URL
+        new_state["offline_strikes"] = 0
+        new_state["last_status"] = "online"
+        return (True, new_state, "Server confirmed ONLINE — updating Discord card.")
+
+    # Confirmed Offline -> Safeguard 2 strike counter
+    strikes = int(new_state.get("offline_strikes", 0)) + 1
+    new_state["offline_strikes"] = strikes
+
+    if NEVER_SHOW_OFFLINE:
+        return (
+            False,
+            new_state,
+            f"Safeguard 2: Confirmed Offline check #{strikes}, but NEVER_SHOW_OFFLINE=True — "
+            "keeping existing Discord card intact.",
+        )
+
+    if has_existing_card and strikes < OFFLINE_STRIKES_REQUIRED:
+        return (
+            False,
+            new_state,
+            f"Safeguard 2: Confirmed Offline strike {strikes}/{OFFLINE_STRIKES_REQUIRED} — "
+            f"holding existing Discord card until {OFFLINE_STRIKES_REQUIRED} consecutive checks confirm Offline.",
+        )
+
+    new_state["last_status"] = "offline"
+    return (
+        True,
+        new_state,
+        f"Confirmed Offline ({strikes}/{OFFLINE_STRIKES_REQUIRED} consecutive checks) — updating Discord card to Offline.",
+    )
+
+
 def main():
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     if not is_valid_webhook(webhook_url):
         print("ERROR: Missing or invalid DISCORD_WEBHOOK_URL secret.")
         sys.exit(1)
 
-    info = asyncio.run(fetch_server_status_async())
-    png_path = info.get("roster_png_path")
-    use_img = bool(png_path and os.path.exists(png_path))
+    status_state = load_status_state()
     message_id = load_message_id()
+    info = asyncio.run(fetch_server_status_async(status_state))
+    png_path = info.get("roster_png_path")
 
     try:
+        should_update, new_state, decision_msg = decide_discord_action(
+            info, status_state, has_existing_card=bool(message_id)
+        )
+        print(decision_msg)
+        save_status_state(new_state)
+
+        if not should_update:
+            return
+
+        use_img = bool(png_path and os.path.exists(png_path))
+
         if message_id:
             payload = build_embed(info, use_image=use_img, is_patch=True)
-            res = send_discord_request("PATCH", f"{webhook_url}/messages/{message_id}", payload, png_path if use_img else None)
+            res = send_discord_request(
+                "PATCH", f"{webhook_url}/messages/{message_id}", payload, png_path if use_img else None
+            )
             if res.status_code == 404:
                 print("Previous Discord card was deleted. Posting a new one...")
                 message_id = None
@@ -1639,7 +1896,9 @@ def main():
 
         if not message_id:
             payload = build_embed(info, use_image=use_img, is_patch=False)
-            res = send_discord_request("POST", f"{webhook_url}?wait=true", payload, png_path if use_img else None)
+            res = send_discord_request(
+                "POST", f"{webhook_url}?wait=true", payload, png_path if use_img else None
+            )
             res.raise_for_status()
             new_id = res.json()["id"]
             save_message_id(new_id)
