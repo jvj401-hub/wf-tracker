@@ -1489,8 +1489,8 @@ async def fetch_server_status_async(status_state: dict) -> dict:
 
 
 def escape_discord_markdown(text: str) -> str:
-    """Escape Discord Markdown syntax characters so usernames render literally."""
-    s = str(text or "").strip()
+    """Escape Discord Markdown syntax characters so usernames render literally on one line."""
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
     # Replace backticks with apostrophes to keep formatting clean, then escape markdown punctuation
     s = s.replace("`", "'")
     s = re.sub(r"([\\*_~|])", r"\\\1", s)
@@ -1501,6 +1501,8 @@ def build_markdown_roster(players: list) -> str:
     """
     Build a native Discord Markdown roster that expands smoothly from 1 to 24 players
     inside ONE single embed card at full native Discord font size on both Desktop and Mobile.
+    Uses '#4'..'#24' (no '4. ' pattern) so Discord never converts rows 4-24 into a multi-line
+    ordered list block.
     """
     if not players:
         return "*No active players online right now*"
@@ -1516,8 +1518,8 @@ def build_markdown_roster(players: list) -> str:
         if rank in medals:
             prefix = f"{medals[rank]} **{safe_name}**"
         else:
-            # Wrapping the rank in bold prevents Discord from indenting it as a numbered list
-            prefix = f"**{rank}. {safe_name}**"
+            # '#4' through '#24' never triggers Discord's ordered-list parser, keeping every row on one line
+            prefix = f"**#{rank} {safe_name}**"
 
         lines.append(f"{prefix} — `{sess}` • `{tot}`")
 
