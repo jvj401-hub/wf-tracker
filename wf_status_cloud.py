@@ -1501,13 +1501,13 @@ def build_markdown_roster(players: list) -> str:
     """
     Build a native Discord Markdown roster that expands smoothly from 1 to 24 players
     inside ONE single embed card at full native Discord font size on both Desktop and Mobile.
-    Uses '#4'..'#24' (no '4. ' pattern) so Discord never converts rows 4-24 into a multi-line
-    ordered list block.
+    Uses unbolded '#4'..'#24' before bold white player names (Option 2) so ranks stay
+    visually softer while every row remains on a single line.
     """
     if not players:
         return "*No active players online right now*"
 
-    lines = ["-# Session • Total"]
+    lines = []
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
 
     for rank, p in enumerate(players[:MAX_PLAYERS_SHOWN], start=1):
@@ -1518,8 +1518,8 @@ def build_markdown_roster(players: list) -> str:
         if rank in medals:
             prefix = f"{medals[rank]} **{safe_name}**"
         else:
-            # '#4' through '#24' never triggers Discord's ordered-list parser, keeping every row on one line
-            prefix = f"**#{rank} {safe_name}**"
+            # Unbolded '#4'..'#24' stays softer light-gray and never triggers Discord's ordered-list parser
+            prefix = f"#{rank} **{safe_name}**"
 
         lines.append(f"{prefix} — `{sess}` • `{tot}`")
 
@@ -1547,7 +1547,8 @@ def build_embed(info: dict, thumbnail_url: str = THUMBNAIL_URL, is_patch: bool =
         status_line = f"🟠 Online (Empty) — 0 / {maximum} Players"
         bar = make_progress_bar(0, maximum)
 
-    roster_heading = f"**Active Players ({current}/{maximum})**" if maximum else f"**Active Players ({current})**"
+    base_heading = f"**Active Players ({current}/{maximum})**" if maximum else f"**Active Players ({current})**"
+    roster_heading = f"{base_heading} — Session • Total" if players else base_heading
     roster_body = build_markdown_roster(players)
 
     desc_parts = [f"**{status_line}**"]
