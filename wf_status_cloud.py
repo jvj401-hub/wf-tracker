@@ -1,5 +1,4 @@
 import asyncio
-import html
 import json
 import os
 import re
@@ -30,8 +29,6 @@ NEVER_SHOW_OFFLINE = False        # Set to True if you never want the Discord ca
 PREFERRED_SERVER_TAG = "midwest"  # Tie-breaker when auto-recovering server link from wfservers.com
 
 THUMBNAIL_URL = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/228380/header.jpg"
-ROSTER_IMAGE_PREFIX = "roster"
-MAX_ROWS_PER_SLICE = 12           # Fits up to 12 players in 1 expanding panel (2 panels max for 13-24) at full 400px desktop width
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -1404,7 +1401,6 @@ async def fetch_server_status_async(status_state: dict) -> dict:
                 "current": 0,
                 "maximum": 24,
                 "players": [],
-                "roster_png_paths": [],
             }
 
         server_id = extract_server_id(server_url)
@@ -1473,18 +1469,11 @@ async def fetch_server_status_async(status_state: dict) -> dict:
                     if fb is not None:
                         pl["total"] = fb
 
-        # Only render PNG slice(s) if we're actually going to send an update to Discord
-        should_render_png = is_online or (
-            not NEVER_SHOW_OFFLINE and (status_state.get("offline_strikes", 0) + 1) >= OFFLINE_STRIKES_REQUIRED
-        )
-        roster_png_paths = []
-        if should_render_png:
-            roster_png_paths = await render_roster_slices_async(browser, players, BASE_DIR)
         await browser.close()
 
     print(
         f"Total scrape time: {time.monotonic() - t0:.1f}s "
-        f"(status={verdict['state']}, {current}/{maximum} players, slices={len(roster_png_paths)})"
+        f"(status={verdict['state']}, {current}/{maximum} players)"
     )
 
     return {
@@ -1496,320 +1485,52 @@ async def fetch_server_status_async(status_state: dict) -> dict:
         "current": current,
         "maximum": maximum,
         "players": players,
-        "roster_png_paths": roster_png_paths,
     }
 
 
-def slice_players(players: list, max_per_slice: int = MAX_ROWS_PER_SLICE) -> list:
-    """
-    Split players into expanding chunks of up to max_per_slice (default 12) so every panel
-    scales cleanly to full 400px width on Desktop Discord (no aspect-ratio shrinking):
-      - 0-12 players  -> 1 single expanding panel (grows row-by-row as players join)
-      - 13-24 players -> 2 seamlessly stacked panels (Ranks 1-12 + 13-24, both full width)
-    Returns list of (start_rank, slice_players) tuples.
-    """
-    trimmed = players[:MAX_PLAYERS_SHOWN]
-    if not trimmed:
-        return [(1, [])]
-    chunks = []
-    for idx in range(0, len(trimmed), max_per_slice):
-        chunks.append((idx + 1, trimmed[idx : idx + max_per_slice]))
-    return chunks
+def escape_discord_markdown(text: str) -> str:
+    """Escape Discord Markdown syntax characters so usernames render literally."""
+    s = str(text or "").strip()
+    # Replace backticks with apostrophes to keep formatting clean, then escape markdown punctuation
+    s = s.replace("`", "'")
+    s = re.sub(r"([\\*_~|])", r"\\\1", s)
+    return s
 
 
-def build_roster_html(
-    players: list,
-    start_rank: int = 1,
-    include_header: bool = True,
-    slice_index: int = 1,
-    total_slices: int = 1,
-) -> str:
-    rows_html = []
+def build_markdown_roster(players: list) -> str:
+    """
+    Build a native Discord Markdown roster that expands smoothly from 1 to 24 players
+    inside ONE single embed card at full native Discord font size on both Desktop and Mobile.
+    """
     if not players:
-        rows_html.append(
-            '<div class="empty-row">No active players online right now</div>'
-        )
-    else:
-        for offset, p in enumerate(players):
-            rank = start_rank + offset
-            if rank == 1:
-                rank_cls = "rank-1"
-            elif rank == 2:
-                rank_cls = "rank-2"
-            elif rank == 3:
-                rank_cls = "rank-3"
-            else:
-                rank_cls = "rank-std"
+        return "*No active players online right now*"
 
-            row_cls = "row row-even" if (rank % 2 == 0) else "row"
-            raw_name = str(p.get("name") or "").strip()
-            safe_name = html.escape(raw_name)
-            sess = html.escape(format_session_time(p.get("session")))
-            tot = html.escape(format_total_time(p.get("total")))
+    lines = ["-# Session • Total"]
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
 
-            rows_html.append(
-                f'<div class="{row_cls}">'
-                f'<div class="col-rank"><span class="badge {rank_cls}">[{rank}]</span></div>'
-                f'<div class="col-name">{safe_name}</div>'
-                f'<div class="col-sess">{sess}</div>'
-                f'<div class="col-tot">{tot}</div>'
-                f'</div>'
-            )
+    for rank, p in enumerate(players[:MAX_PLAYERS_SHOWN], start=1):
+        safe_name = escape_discord_markdown(p.get("name") or "Unknown")
+        sess = format_session_time(p.get("session"))
+        tot = format_total_time(p.get("total"))
 
-    if total_slices <= 1:
-        radius_css = "8px"
-    elif slice_index == 1:
-        radius_css = "8px 8px 4px 4px"
-    elif slice_index == total_slices:
-        radius_css = "4px 4px 8px 8px"
-    else:
-        radius_css = "4px"
+        if rank in medals:
+            prefix = f"{medals[rank]} **{safe_name}**"
+        else:
+            # Wrapping the rank in bold prevents Discord from indenting it as a numbered list
+            prefix = f"**{rank}. {safe_name}**"
 
-    header_html = (
-        '    <div class="header">\n'
-        '      <div class="col-rank">Rank</div>\n'
-        '      <div class="col-name">Player</div>\n'
-        '      <div class="col-sess">Session</div>\n'
-        '      <div class="col-tot">Total</div>\n'
-        '    </div>\n'
-        if include_header
-        else ""
-    )
-    body_rows = "\n".join(rows_html)
-    return f"""<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8" />
-<style>
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{
-    background: #2b2d31;
-    font-family: 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif;
-    color: #ffffff;
-    width: 454px;
-  }}
-  #roster-card {{
-    width: 454px;
-    background: #1e1f22;
-    border: 1px solid #383a40;
-    border-radius: {radius_css};
-    overflow: hidden;
-  }}
-  .header {{
-    display: flex;
-    align-items: center;
-    height: 25px;
-    padding: 0 6px;
-    background: #17181b;
-    border-bottom: 1px solid #32343a;
-    font-family: 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif;
-    font-size: 11.5px;
-    font-weight: 700;
-    letter-spacing: 0.4px;
-    color: #b5bac1;
-    text-transform: uppercase;
-  }}
-  .row {{
-    display: flex;
-    align-items: center;
-    height: 26px;
-    padding: 0 6px;
-    border-bottom: 1px solid #26282d;
-    font-size: 14.5px;
-    line-height: 1.15;
-  }}
-  .row.row-even {{
-    background: #222428;
-  }}
-  .row:last-child {{
-    border-bottom: none;
-  }}
-  .col-rank {{
-    width: 42px;
-    flex-shrink: 0;
-    font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 13px;
-    font-weight: 700;
-  }}
-  .badge {{
-    display: inline-block;
-    min-width: 35px;
-    text-align: center;
-    padding: 1px 2px;
-    border-radius: 4px;
-    letter-spacing: -0.5px;
-  }}
-  .rank-1 {{
-    color: #f5c542;
-    background: rgba(245, 197, 66, 0.14);
-    border: 1px solid rgba(245, 197, 66, 0.45);
-  }}
-  .rank-2 {{
-    color: #c5cbd3;
-    background: rgba(197, 203, 211, 0.14);
-    border: 1px solid rgba(197, 203, 211, 0.40);
-  }}
-  .rank-3 {{
-    color: #e8833a;
-    background: rgba(232, 131, 58, 0.14);
-    border: 1px solid rgba(232, 131, 58, 0.45);
-  }}
-  .rank-std {{
-    color: #ffffff;
-    background: #2b2d31;
-    border: 1px solid #3a3d44;
-  }}
-  .col-name {{
-    flex: 1;
-    min-width: 0;
-    padding-right: 6px;
-    font-size: 14.5px;
-    font-weight: 700;
-    letter-spacing: -0.15px;
-    color: #ffffff;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }}
-  .col-sess {{
-    width: 76px;
-    flex-shrink: 0;
-    text-align: right;
-    font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 15px;
-    font-weight: 700;
-    letter-spacing: -0.4px;
-    color: #ffffff;
-    font-variant-numeric: tabular-nums;
-  }}
-  .col-tot {{
-    width: 84px;
-    flex-shrink: 0;
-    text-align: right;
-    font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 15px;
-    font-weight: 700;
-    letter-spacing: -0.4px;
-    color: #ffffff;
-    font-variant-numeric: tabular-nums;
-  }}
-  .header .col-rank,
-  .header .col-name,
-  .header .col-sess,
-  .header .col-tot {{
-    font-family: 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif;
-    font-size: 11.5px;
-    font-weight: 700;
-    letter-spacing: 0.4px;
-    color: #b5bac1;
-  }}
-  .empty-row {{
-    padding: 16px 10px;
-    text-align: center;
-    color: #dcdfe4;
-    font-size: 15px;
-    font-weight: 600;
-  }}
-</style>
-</head>
-<body>
-  <div id="roster-card">
-{header_html}{body_rows}
-  </div>
-</body>
-</html>"""
+        lines.append(f"{prefix} — `{sess}` • `{tot}`")
+
+    return "\n".join(lines)
 
 
-async def render_roster_slices_async(browser, players: list, out_dir: str) -> list:
-    """
-    Render 1-2 crisp 2x retina PNG panels (up to 12 players per panel, growing dynamically
-    row-by-row as player count increases) at a 454px width so both Desktop and Mobile
-    Discord display clean, evenly sized, non-shrinking text.
-    """
-    slices = slice_players(players, MAX_ROWS_PER_SLICE)
-    total_slices = len(slices)
-    rendered_paths = []
-    try:
-        ctx = await browser.new_context(
-            viewport={"width": 490, "height": 600},
-            device_scale_factor=2,
-        )
-        page = await ctx.new_page()
-        for idx, (start_rank, chunk) in enumerate(slices, start=1):
-            fname = f"{ROSTER_IMAGE_PREFIX}_{idx}.png"
-            out_path = os.path.join(out_dir, fname)
-            html_doc = build_roster_html(
-                chunk,
-                start_rank=start_rank,
-                include_header=(idx == 1),
-                slice_index=idx,
-                total_slices=total_slices,
-            )
-            await page.set_content(html_doc, wait_until="domcontentloaded")
-            await page.evaluate(
-                """async () => {
-                  if (document.fonts && document.fonts.ready) {
-                    await document.fonts.ready;
-                  }
-                  for (const el of document.querySelectorAll('.row .col-name')) {
-                    let size = parseFloat(getComputedStyle(el).fontSize) || 14.5;
-                    while (el.scrollWidth > el.clientWidth + 1 && size > 10.0) {
-                      size -= 0.5;
-                      el.style.fontSize = size + 'px';
-                    }
-                  }
-                }"""
-            )
-            card = page.locator("#roster-card")
-            await card.screenshot(path=out_path, type="png")
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-                rendered_paths.append(out_path)
-            else:
-                raise RuntimeError(f"Empty PNG generated for slice {idx}")
-        await ctx.close()
-        return rendered_paths
-    except Exception as e:
-        print(f"Roster PNG slice render fallback triggered: {e}")
-        for p in rendered_paths:
-            try:
-                os.remove(p)
-            except Exception:
-                pass
-        return []
-
-
-def build_mobile_safe_text_fallback(players: list) -> str:
-    """32-char plain monospace fallback (no ANSI codes) if PNG rendering ever fails."""
-    lines = [f"{'#':<3} {'Player':<13} {'Sess':>6} {'Total':>7}", "-" * 32]
-    if not players:
-        lines.append("  No active players online")
-    else:
-        for rank, p in enumerate(players[:MAX_PLAYERS_SHOWN], start=1):
-            r_str = f"{rank}."
-            nm = p["name"].replace("`", "'")
-            nm = (nm[:12] + "…") if len(nm) > 13 else nm
-            s_full = format_session_time(p.get("session"))
-            s_short = s_full[:5] if s_full != "--:--:--" else "--:--"
-            t_full = format_total_time(p.get("total"))
-            t_short = t_full[:-3] if len(t_full) >= 8 and t_full != "--:--:--" else "--:--"
-            lines.append(f"{r_str:<3} {nm:<13} {s_short:>6} {t_short:>7}")
-    return "```\n" + "\n".join(lines) + "\n```"
-
-
-def build_embed(
-    info: dict,
-    thumbnail_url: str = THUMBNAIL_URL,
-    image_filenames: list = None,
-    is_patch: bool = False,
-) -> dict:
+def build_embed(info: dict, thumbnail_url: str = THUMBNAIL_URL, is_patch: bool = False) -> dict:
     found = info["found"]
     current = info["current"]
     maximum = info["maximum"]
     display_name = info.get("server_name") or SERVER_NAME
     card_url = info.get("server_url") or TARGET_URL
     players = info.get("players", [])
-    image_filenames = list(image_filenames or [])
-    use_images = len(image_filenames) > 0
 
     if not found:
         color = 0x95A5A6
@@ -1825,17 +1546,21 @@ def build_embed(
         bar = make_progress_bar(0, maximum)
 
     roster_heading = f"**Active Players ({current}/{maximum})**" if maximum else f"**Active Players ({current})**"
+    roster_body = build_markdown_roster(players)
 
     desc_parts = [f"**{status_line}**"]
     if bar:
         desc_parts.append(bar)
     desc_parts.append("")
     desc_parts.append(roster_heading)
-    if not use_images:
-        desc_parts.append(build_mobile_safe_text_fallback(players))
+    desc_parts.append(roster_body)
     description = "\n".join(desc_parts)
 
-    first_embed = {
+    # Safety guard for Discord's 4096-char embed description limit
+    if len(description) > 4090:
+        description = description[:4087] + "…"
+
+    embed = {
         "author": {
             "name": "wfservers.com — Server Tracker",
             "url": TARGET_URL,
@@ -1844,65 +1569,28 @@ def build_embed(
         "url": card_url,
         "description": description,
         "color": color,
+        "footer": {"text": "Source: wfservers.com • 24/7 Cloud Auto-Update"},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
     if thumbnail_url:
-        first_embed["thumbnail"] = {"url": thumbnail_url}
+        embed["thumbnail"] = {"url": thumbnail_url}
 
-    embeds = [first_embed]
-
-    if use_images:
-        first_embed["image"] = {"url": f"attachment://{image_filenames[0]}"}
-        # Additional stacked embeds omit "url" so Discord stacks them vertically at full 400px width
-        # instead of merging them into a small 2x2 gallery grid.
-        for fname in image_filenames[1:]:
-            embeds.append(
-                {
-                    "color": color,
-                    "image": {"url": f"attachment://{fname}"},
-                }
-            )
-
-    # Put footer and timestamp on the bottom-most embed so the stacked slices read as one unified card
-    embeds[-1]["footer"] = {"text": "Source: wfservers.com • 24/7 Cloud Auto-Update"}
-    embeds[-1]["timestamp"] = datetime.now(timezone.utc).isoformat()
-
-    payload = {"embeds": embeds}
-    if use_images:
-        payload["attachments"] = (
-            []
-            if is_patch
-            else [{"id": idx, "filename": fname} for idx, fname in enumerate(image_filenames)]
-        )
-    elif is_patch:
+    payload = {
+        "embeds": [embed],
+        "allowed_mentions": {"parse": []},
+    }
+    if is_patch:
+        # Clears any leftover PNG attachments from earlier image-based builds cleanly
         payload["attachments"] = []
 
     return payload
 
 
-def send_discord_request(method: str, url: str, payload: dict, image_paths: list = None):
-    image_blobs = []
-    for path in (image_paths or []):
-        if path and os.path.exists(path):
-            with open(path, "rb") as f:
-                image_blobs.append((os.path.basename(path), f.read()))
-
+def send_discord_request(method: str, url: str, payload: dict):
+    res = None
     for attempt in range(3):
-        if image_blobs:
-            files_part = {
-                f"files[{idx}]": (fname, blob, "image/png")
-                for idx, (fname, blob) in enumerate(image_blobs)
-            }
-            res = requests.request(
-                method,
-                url,
-                data={"payload_json": json.dumps(payload)},
-                files=files_part,
-                timeout=25,
-            )
-        else:
-            res = requests.request(method, url, json=payload, timeout=20)
-
+        res = requests.request(method, url, json=payload, timeout=20)
         if res.status_code == 429:
             retry_after = float(res.json().get("retry_after", 2))
             time.sleep(min(retry_after, 10))
@@ -1975,52 +1663,37 @@ def main():
     status_state = load_status_state()
     message_id = load_message_id()
     info = asyncio.run(fetch_server_status_async(status_state))
-    png_paths = [p for p in (info.get("roster_png_paths") or []) if p and os.path.exists(p)]
-    png_names = [os.path.basename(p) for p in png_paths]
 
-    try:
-        should_update, new_state, decision_msg = decide_discord_action(
-            info, status_state, has_existing_card=bool(message_id)
-        )
-        print(decision_msg)
-        save_status_state(new_state)
+    should_update, new_state, decision_msg = decide_discord_action(
+        info, status_state, has_existing_card=bool(message_id)
+    )
+    print(decision_msg)
+    save_status_state(new_state)
 
-        if not should_update:
-            return
+    if not should_update:
+        return
 
-        if message_id:
-            payload = build_embed(info, image_filenames=png_names, is_patch=True)
-            res = send_discord_request(
-                "PATCH", f"{webhook_url}/messages/{message_id}", payload, png_paths
-            )
-            if res.status_code == 404:
-                print("Previous Discord card was deleted. Posting a new one...")
-                message_id = None
-            else:
-                res.raise_for_status()
-                with_totals = sum(1 for pl in info["players"] if parse_duration_seconds(pl.get("total")) is not None)
-                print(
-                    f"Updated card: {info['current']}/{info['maximum']} players "
-                    f"({len(info['players'])} listed, {with_totals} with Get ReKt420 Total, slices={len(png_paths)})"
-                )
-
-        if not message_id:
-            payload = build_embed(info, image_filenames=png_names, is_patch=False)
-            res = send_discord_request(
-                "POST", f"{webhook_url}?wait=true", payload, png_paths
-            )
+    if message_id:
+        payload = build_embed(info, is_patch=True)
+        res = send_discord_request("PATCH", f"{webhook_url}/messages/{message_id}", payload)
+        if res.status_code == 404:
+            print("Previous Discord card was deleted. Posting a new one...")
+            message_id = None
+        else:
             res.raise_for_status()
-            new_id = res.json()["id"]
-            save_message_id(new_id)
-            print(f"Posted new live Discord card! Message ID saved: {new_id}")
-    finally:
-        # Remove all temporary PNG slices so git commit step never bloats the repository
-        for p in png_paths:
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
+            with_totals = sum(1 for pl in info["players"] if parse_duration_seconds(pl.get("total")) is not None)
+            print(
+                f"Updated card: {info['current']}/{info['maximum']} players "
+                f"({len(info['players'])} listed, {with_totals} with Get ReKt420 Total)"
+            )
+
+    if not message_id:
+        payload = build_embed(info, is_patch=False)
+        res = send_discord_request("POST", f"{webhook_url}?wait=true", payload)
+        res.raise_for_status()
+        new_id = res.json()["id"]
+        save_message_id(new_id)
+        print(f"Posted new live Discord card! Message ID saved: {new_id}")
 
 
 if __name__ == "__main__":
