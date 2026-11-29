@@ -31,7 +31,7 @@ PREFERRED_SERVER_TAG = "midwest"  # Tie-breaker when auto-recovering server link
 
 THUMBNAIL_URL = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/228380/header.jpg"
 ROSTER_IMAGE_PREFIX = "roster"
-MAX_ROWS_PER_SLICE = 9            # Keeps every slice <= 300px tall on 420px width so Desktop Discord NEVER shrinks it
+MAX_ROWS_PER_SLICE = 12           # Fits up to 12 players in 1 expanding panel (2 panels max for 13-24) at full 400px desktop width
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -1502,9 +1502,10 @@ async def fetch_server_status_async(status_state: dict) -> dict:
 
 def slice_players(players: list, max_per_slice: int = MAX_ROWS_PER_SLICE) -> list:
     """
-    Split players into chunks of at most max_per_slice (default 9) so every PNG stays
-    <= 300px tall on a 420px canvas. Discord desktop enforces a 400x300px cap per embed
-    image, so keeping each slice <= 300px guarantees full 400px width and full-size fonts.
+    Split players into expanding chunks of up to max_per_slice (default 12) so every panel
+    scales cleanly to full 400px width on Desktop Discord (no aspect-ratio shrinking):
+      - 0-12 players  -> 1 single expanding panel (grows row-by-row as players join)
+      - 13-24 players -> 2 seamlessly stacked panels (Ranks 1-12 + 13-24, both full width)
     Returns list of (start_rank, slice_players) tuples.
     """
     trimmed = players[:MAX_PLAYERS_SHOWN]
@@ -1516,7 +1517,13 @@ def slice_players(players: list, max_per_slice: int = MAX_ROWS_PER_SLICE) -> lis
     return chunks
 
 
-def build_roster_html(players: list, start_rank: int = 1, include_header: bool = True) -> str:
+def build_roster_html(
+    players: list,
+    start_rank: int = 1,
+    include_header: bool = True,
+    slice_index: int = 1,
+    total_slices: int = 1,
+) -> str:
     rows_html = []
     if not players:
         rows_html.append(
@@ -1549,6 +1556,15 @@ def build_roster_html(players: list, start_rank: int = 1, include_header: bool =
                 f'</div>'
             )
 
+    if total_slices <= 1:
+        radius_css = "8px"
+    elif slice_index == 1:
+        radius_css = "8px 8px 4px 4px"
+    elif slice_index == total_slices:
+        radius_css = "4px 4px 8px 8px"
+    else:
+        radius_css = "4px"
+
     header_html = (
         '    <div class="header">\n'
         '      <div class="col-rank">Rank</div>\n'
@@ -1570,36 +1586,36 @@ def build_roster_html(players: list, start_rank: int = 1, include_header: bool =
     background: #2b2d31;
     font-family: 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif;
     color: #ffffff;
-    width: 420px;
+    width: 454px;
   }}
   #roster-card {{
-    width: 420px;
+    width: 454px;
     background: #1e1f22;
     border: 1px solid #383a40;
-    border-radius: 8px;
+    border-radius: {radius_css};
     overflow: hidden;
   }}
   .header {{
     display: flex;
     align-items: center;
-    height: 28px;
+    height: 25px;
     padding: 0 6px;
     background: #17181b;
     border-bottom: 1px solid #32343a;
     font-family: 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif;
-    font-size: 13px;
+    font-size: 11.5px;
     font-weight: 700;
-    letter-spacing: 0.3px;
-    color: #dcdfe4;
+    letter-spacing: 0.4px;
+    color: #b5bac1;
     text-transform: uppercase;
   }}
   .row {{
     display: flex;
     align-items: center;
-    height: 30px;
+    height: 26px;
     padding: 0 6px;
     border-bottom: 1px solid #26282d;
-    font-size: 16px;
+    font-size: 14.5px;
     line-height: 1.15;
   }}
   .row.row-even {{
@@ -1609,19 +1625,19 @@ def build_roster_html(players: list, start_rank: int = 1, include_header: bool =
     border-bottom: none;
   }}
   .col-rank {{
-    width: 44px;
+    width: 42px;
     flex-shrink: 0;
     font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 14.5px;
+    font-size: 13px;
     font-weight: 700;
   }}
   .badge {{
     display: inline-block;
-    min-width: 38px;
+    min-width: 35px;
     text-align: center;
-    padding: 2px 2px;
+    padding: 1px 2px;
     border-radius: 4px;
-    letter-spacing: -0.6px;
+    letter-spacing: -0.5px;
   }}
   .rank-1 {{
     color: #f5c542;
@@ -1646,34 +1662,34 @@ def build_roster_html(players: list, start_rank: int = 1, include_header: bool =
   .col-name {{
     flex: 1;
     min-width: 0;
-    padding-right: 5px;
-    font-size: 16px;
+    padding-right: 6px;
+    font-size: 14.5px;
     font-weight: 700;
-    letter-spacing: -0.2px;
+    letter-spacing: -0.15px;
     color: #ffffff;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }}
   .col-sess {{
-    width: 80px;
+    width: 76px;
     flex-shrink: 0;
     text-align: right;
     font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 16.5px;
+    font-size: 15px;
     font-weight: 700;
-    letter-spacing: -0.5px;
+    letter-spacing: -0.4px;
     color: #ffffff;
     font-variant-numeric: tabular-nums;
   }}
   .col-tot {{
-    width: 90px;
+    width: 84px;
     flex-shrink: 0;
     text-align: right;
     font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-    font-size: 16.5px;
+    font-size: 15px;
     font-weight: 700;
-    letter-spacing: -0.5px;
+    letter-spacing: -0.4px;
     color: #ffffff;
     font-variant-numeric: tabular-nums;
   }}
@@ -1682,16 +1698,16 @@ def build_roster_html(players: list, start_rank: int = 1, include_header: bool =
   .header .col-sess,
   .header .col-tot {{
     font-family: 'Liberation Sans', 'DejaVu Sans', Arial, sans-serif;
-    font-size: 13px;
+    font-size: 11.5px;
     font-weight: 700;
-    letter-spacing: 0.3px;
-    color: #dcdfe4;
+    letter-spacing: 0.4px;
+    color: #b5bac1;
   }}
   .empty-row {{
-    padding: 20px 10px;
+    padding: 16px 10px;
     text-align: center;
     color: #dcdfe4;
-    font-size: 17px;
+    font-size: 15px;
     font-weight: 600;
   }}
 </style>
@@ -1706,22 +1722,29 @@ def build_roster_html(players: list, start_rank: int = 1, include_header: bool =
 
 async def render_roster_slices_async(browser, players: list, out_dir: str) -> list:
     """
-    Render 1-3 crisp 2x retina PNG slices (<=9 players each, <=300px tall on 420px canvas)
-    so Desktop Discord displays EVERY slice at full 400px width with full-size readable text,
-    while Mobile Discord stays sharp and aligned.
+    Render 1-2 crisp 2x retina PNG panels (up to 12 players per panel, growing dynamically
+    row-by-row as player count increases) at a 454px width so both Desktop and Mobile
+    Discord display clean, evenly sized, non-shrinking text.
     """
     slices = slice_players(players, MAX_ROWS_PER_SLICE)
+    total_slices = len(slices)
     rendered_paths = []
     try:
         ctx = await browser.new_context(
-            viewport={"width": 460, "height": 500},
+            viewport={"width": 490, "height": 600},
             device_scale_factor=2,
         )
         page = await ctx.new_page()
         for idx, (start_rank, chunk) in enumerate(slices, start=1):
             fname = f"{ROSTER_IMAGE_PREFIX}_{idx}.png"
             out_path = os.path.join(out_dir, fname)
-            html_doc = build_roster_html(chunk, start_rank=start_rank, include_header=(idx == 1))
+            html_doc = build_roster_html(
+                chunk,
+                start_rank=start_rank,
+                include_header=(idx == 1),
+                slice_index=idx,
+                total_slices=total_slices,
+            )
             await page.set_content(html_doc, wait_until="domcontentloaded")
             await page.evaluate(
                 """async () => {
@@ -1729,8 +1752,8 @@ async def render_roster_slices_async(browser, players: list, out_dir: str) -> li
                     await document.fonts.ready;
                   }
                   for (const el of document.querySelectorAll('.row .col-name')) {
-                    let size = parseFloat(getComputedStyle(el).fontSize) || 16;
-                    while (el.scrollWidth > el.clientWidth + 1 && size > 10.5) {
+                    let size = parseFloat(getComputedStyle(el).fontSize) || 14.5;
+                    while (el.scrollWidth > el.clientWidth + 1 && size > 10.0) {
                       size -= 0.5;
                       el.style.fontSize = size + 'px';
                     }
@@ -1801,7 +1824,7 @@ def build_embed(
         status_line = f"🟠 Online (Empty) — 0 / {maximum} Players"
         bar = make_progress_bar(0, maximum)
 
-    roster_heading = f"### Active Players ({current}/{maximum})" if maximum else f"### Active Players ({current})"
+    roster_heading = f"**Active Players ({current}/{maximum})**" if maximum else f"**Active Players ({current})**"
 
     desc_parts = [f"**{status_line}**"]
     if bar:
