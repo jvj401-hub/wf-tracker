@@ -1565,7 +1565,7 @@ def build_embed(info: dict, thumbnail_url: str = THUMBNAIL_URL, is_patch: bool =
 
     embed = {
         "author": {
-            "name": "wfservers.com — Server Tracker",
+            "name": "wfservers.com — Wreckfest Live Server Stats",
             "url": TARGET_URL,
         },
         "title": f"Wreckfest — {display_name}",
